@@ -1,322 +1,201 @@
-# Car Segmentation with U-Net (Stanford Cars)
+# Car Segmentation with U‑Net (Stanford Cars) — Colab-First
 
-> **TL;DR**: This repo builds **image–mask pairs** from the **Stanford Cars** dataset (using the provided bounding boxes with optional GrabCut refinement) and trains a **U-Net** segmentation model via **transfer learning** with a **pretrained encoder**. Includes a Colab notebook and simple CLI-style scripts/configs.
-
----
-
-## Table of Contents
-- [Overview](#overview)
-- [Features](#features)
-- [Repo Structure](#repo-structure)
-- [Dataset](#dataset)
-- [Environment & Installation](#environment--installation)
-- [Quickstart](#quickstart)
-- [Data Preparation (Image–Mask Pairs)](#data-preparation-image–mask-pairs)
-- [Configuration](#configuration)
-- [Training](#training)
-- [Evaluation & Metrics](#evaluation--metrics)
-- [Inference](#inference)
-- [Results (Example)](#results-example)
-- [Reproducibility](#reproducibility)
-- [Known Limitations](#known-limitations)
-- [FAQ](#faq)
-- [Citations & Acknowledgments](#citations--acknowledgments)
-- [License](#license)
+> **Pipeline:** **Images → OWL‑V2 (zero‑shot detection) → Bounding Boxes → SAM 2 (mask refinement) → Binary Masks → U‑Net training**  
+> Notebook-first repo: run everything from `Car_Segmentation_UNet_Colab.ipynb`.
 
 ---
 
-## Overview
-
-This project converts the **Stanford Cars** classification dataset (which includes **images** and **bounding boxes**) into **binary segmentation** data (foreground: car; background: non-car). It then trains a **U-Net** model that uses a **pretrained encoder** (e.g., ResNet/EfficientNet) for better convergence and accuracy with limited data.
-
-**What you get:**
-- A repeatable **data generation pipeline** for image–mask pairs.
-- A **U-Net** training workflow (PyTorch + [segmentation-models-pytorch](https://github.com/qubvel/segmentation_models.pytorch)).
-- Clear **configs**, **CLI examples**, and a **Google Colab notebook** (`Car_Segmentation_UNet_Colab.ipynb`).
-
----
-
-## Features
-
-- ✔️ **Mask generation from bounding boxes** (fast)  
-- ✔️ **Optional GrabCut refinement** using OpenCV for tighter car masks  
-- ✔️ **Transfer learning U-Net** with **pretrained encoders** (ImageNet)  
-- ✔️ **Albumentations** for strong, reproducible augmentations  
-- ✔️ **Mixed precision** training (optional)  
-- ✔️ **TensorBoard** logging for losses/metrics  
-- ✔️ Simple **config-driven** training (YAML)
-
----
-
-## Repo Structure
-
+## What’s in this repo
 ```
 .
-├── Car_Segmentation_UNet_Colab.ipynb     # End-to-end Colab workflow
-├── configs/
-│   └── car_unet_resnet34.yaml            # Example training config
-├── scripts/
-│   ├── make_masks_from_bboxes.py         # Generate masks from bounding boxes (with optional GrabCut)
-│   ├── train_unet.py                     # Train loop (SMP U-Net + pretrained encoder)
-│   └── infer_unet.py                     # Inference script on images/folders
-├── src/
-│   ├── data.py                           # Dataset + transforms
-│   ├── model.py                          # Model factory (U-Net + encoder)
-│   └── utils.py                          # Helpers (metrics, I/O, seeding)
-└── data/
-    ├── raw/                              # Place original Stanford Cars images and annotations here
-    ├── masks/                            # Generated binary masks (PNG 0/1)
-    ├── splits/                           # train.txt / val.txt / test.txt (paths or IDs)
-    └── processed/                        # (optional) any processed caches
+├── Car_Segmentation_UNet_Colab.ipynb   # end‑to‑end pipeline (data → masks → training → eval)
+└── README.md                           # you’re here
+```
+No separate scripts yet — the notebook contains all code cells.
+
+---
+
+## End‑to‑End Overview
+
+1) **Data generation (image–mask pairs)**  
+   - Use **Google OWL‑V2** (`google/owlv2-large-patch14-ensemble`) for **zero‑shot car detection** from text prompts (e.g., “car”, “sedan”, “SUV”, “pickup”).  
+   - Convert OWL‑V2 **boxes → pixel masks** with **Segment Anything v2 (SAM 2)** using **`facebook/sam2.1-hiera-base-plus`**.  
+   - Merge per‑box masks into a single **binary car mask** for semantic segmentation (car=1, background=0).  
+   - Save `images/` (JPEG) and `masks/` (PNG, 0/255), plus **`meta.csv`** with provenance.
+
+2) **Training (U‑Net)**  
+   - **Architecture:** `smp.Unet` with **EfficientNet‑B2** encoder (**ImageNet** weights), optional **SCSE** decoder attention.  
+   - **Transforms:** Albumentations for resize/letterbox + geometric & color augs.  
+   - **Loss/Optim:** **BCE + Dice** (0.5/0.5), **AdamW**, **CosineAnnealingLR**, **AMP** (mixed precision).  
+   - **Warm start:** freeze encoder for a few epochs, then **unfreeze** for fine‑tuning.  
+   - **Metrics:** **IoU (Jaccard)** and **Dice (F1)** via TorchMetrics.  
+   - **Checkpoint:** best by **val IoU** → `unet_effb2_best.pth` under `OUT_DIR`.
+
+---
+
+## Data Generation — OWL‑V2 → SAM 2
+
+**Key variables (set in the notebook):**
+- `ROOT_DIR`: root folder of raw car images (can be nested by brand/model).  
+- `OUT_DIR`: output dataset root (created with `images/` + `masks/`).  
+- `MODEL_TYPE = "sam2.1_hiera_base_plus"` and `SAM2_CKPT` path (auto‑downloaded if not present).  
+- `USE_DETECTOR = True` → use **OWL‑V2** boxes; set to `False` to run **SAM 2 automatic masks** (slower).  
+- `LONG_SIDE = 1024`: images are resized so the **longer edge = 1024** (aspect‑ratio kept) before labeling.
+
+**Detector init (when `USE_DETECTOR=True`):**
+```python
+from transformers import Owlv2Processor, Owlv2ForObjectDetection
+processor = Owlv2Processor.from_pretrained("google/owlv2-large-patch14-ensemble")
+det_model = Owlv2ForObjectDetection.from_pretrained("google/owlv2-large-patch14-ensemble").to(device).eval()
+# Prompts: ["car", "sedan", "SUV", "pickup", ...]
 ```
 
-> **Note:** File names are illustrative; tweak to match your actual repo if different.
-
----
-
-## Dataset
-
-- **Source**: *Stanford Cars dataset* (images + bounding boxes).  
-- **Task**: Convert bounding boxes to **binary masks** (`1` for car, `0` for background). Optionally refine with **GrabCut** for tighter object boundaries.  
-- **Output format**:  
-  - Images: original JPEG/PNG.  
-  - Masks: single-channel PNG, same H×W as image, pixel values in `{0, 1}`.  
-
-> ⚠️ **Licensing**: Use the dataset under its original license/terms. Do **not** redistribute images here. Add instructions for users to download it themselves.
-
----
-
-## Environment & Installation
-
-- **Python**: 3.9–3.11
-- **Recommended packages**:
-  - `torch`, `torchvision` (CUDA optional)
-  - `segmentation-models-pytorch` (SMP) + `timm`
-  - `albumentations`, `opencv-python`, `numpy`, `pillow`
-  - `scikit-learn`, `matplotlib`, `tqdm`, `pyyaml`, `tensorboard`
-
-```bash
-# create & activate venv (example)
-python -m venv .venv
-source .venv/bin/activate   # Windows: .venv\Scripts\activate
-
-# install deps
-pip install -U pip
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121  # pick your CUDA/CPU wheels
-pip install segmentation-models-pytorch timm albumentations opencv-python numpy pillow scikit-learn matplotlib tqdm pyyaml tensorboard
+**SAM 2 init:**
+```python
+from sam2.sam2_image_predictor import SAM2ImagePredictor
+predictor = SAM2ImagePredictor.from_pretrained("facebook/sam2.1-hiera-base-plus")
+predictor.model.to(device)
 ```
 
-> On **Colab**, see `Car_Segmentation_UNet_Colab.ipynb` for a turnkey environment.
+**Boxes → masks (core logic):**
+```python
+def masks_from_boxes(img_rgb, boxes_xyxy):
+    predictor.set_image(img_rgb)  # one encoder pass per image
+    ms = []
+    for b in boxes_xyxy:
+        masks, scores, _ = predictor.predict(box=b, multimask_output=True)
+        ms.append(masks[np.argmax(scores)].astype(np.uint8))  # pick best proposal
+    return np.maximum.reduce(ms) if ms else np.zeros(img_rgb.shape[:2], np.uint8)
+```
+- Multiple instance masks are **merged** with `np.maximum.reduce` → **one binary mask** per image.
+- Saved as **PNG** (0/255). Images saved as **JPEG (quality=95)**.
+
+**Balanced selection & resume:**
+- Notebook **recursively lists** images, **groups by folder**, then **samples a balanced subset** (brand/model‑wise) with a fixed `SEED`.  
+- Resume is supported via `selected_paths.txt` and `SKIP_EXISTING=True` (skips stems already saved).
+
+**Metadata:** a **`meta.csv`** is appended with per‑item rows:  
+`[orig_path, brand, stem, n_boxes, mask_pixels, H, W]`
+
+> If an external split file is not found, the notebook falls back to a **random train/test split** and reports counts (e.g., `train=1118, test=280`).
 
 ---
 
-## Quickstart
+## Training — U‑Net (SMP)
 
-1. **Download** Stanford Cars dataset (images + annotations). Put them under `data/raw/`.
-2. **Generate masks**:
-   ```bash
-   python scripts/make_masks_from_bboxes.py      --images_dir data/raw/images      --ann_file data/raw/cars_ann.csv      --out_dir data/masks      --mode grabcut   # options: bbox | grabcut
-   ```
-3. **Create splits** (train/val/test) under `data/splits/` or rely on a script/notebook cell to auto-split.
-4. **Train U-Net**:
-   ```bash
-   python scripts/train_unet.py --config configs/car_unet_resnet34.yaml
-   ```
-5. **Run inference**:
-   ```bash
-   python scripts/infer_unet.py      --weights runs/exp_best.pth      --input_dir data/raw/images/test      --out_dir runs/preds_test
-   ```
+**Config block in notebook (defaults):**
+```python
+# Paths
+TRAIN_DIR = "/content/.../train"   # must contain images/, masks/
+TEST_DIR  = "/content/.../test"
+OUT_DIR   = "/content/.../UNet_EffB2_runs"
 
----
+# Model
+ENCODER = "timm-efficientnet-b2"
+ENCODER_WEIGHTS = "imagenet"
+ATTN_SCSE = True                    # decoder attention
 
-## Data Preparation (Image–Mask Pairs)
-
-Two modes are supported:
-
-### 1) **BBox-to-mask** (fast, coarse)
-- For each image, fill the provided car bounding box as `1` (car), elsewhere `0`.
-- Pros: simple and fast. Cons: rectangular mask may include background.
-
-### 2) **GrabCut refinement** (better boundaries)
-- Initialize GrabCut with the bbox and iterate for `n` steps to refine the foreground.
-- Produces tighter car masks without hand annotations.
-
-**Example CLI**:
-```bash
-python scripts/make_masks_from_bboxes.py   --images_dir data/raw/images   --ann_file data/raw/cars_ann.csv   --out_dir data/masks   --mode grabcut   --grabcut_iters 5
+# Hyper‑params
+IMG_SIZE = 512
+BATCH = 8
+EPOCHS = 30
+LR = 3e-4
+WEIGHT_DECAY = 1e-4
+WARM_FREEZE = 3                    # freeze encoder for first WARM_FREEZE epochs
+MIXED = True                       # AMP
 ```
 
-**Mask spec**:
-- Single-channel PNG (H×W), `{0, 1}` values.
-- Same filename stem as image (e.g., `img_0001.jpg` → `img_0001.png`).
+**Albumentations transforms:**
+```python
+# Train
+A.Compose([
+    A.LongestMaxSize(max_size=IMG_SIZE, interpolation=cv2.INTER_CUBIC),
+    A.PadIfNeeded(IMG_SIZE, IMG_SIZE, border_mode=cv2.BORDER_CONSTANT, value=0, mask_value=0),
+    A.HorizontalFlip(p=0.5),
+    A.ShiftScaleRotate(shift_limit=0.05, scale_limit=0.25, rotate_limit=10,
+                       border_mode=cv2.BORDER_CONSTANT, value=0, mask_value=0, p=0.8),
+    A.RandomBrightnessContrast(0.15, 0.15, p=0.5),
+    A.HueSaturationValue(10, 15, 10, p=0.3),
+    A.GaussNoise(p=0.2),
+    ToTensorV2(),
+])
 
----
+# Test/Val
+A.Compose([
+    A.LongestMaxSize(max_size=IMG_SIZE, interpolation=cv2.INTER_CUBIC),
+    A.PadIfNeeded(IMG_SIZE, IMG_SIZE, border_mode=cv2.BORDER_CONSTANT, value=0, mask_value=0),
+    ToTensorV2(),
+])
+```
+- Normalization uses **SMP encoder preprocessing** (`mean/std` from `smp.encoders.get_preprocessing_params(...)`).
 
-## Configuration
-
-Example `configs/car_unet_resnet34.yaml`:
-```yaml
-# data
-images_dir: data/raw/images
-masks_dir: data/masks
-train_split: data/splits/train.txt
-val_split:   data/splits/val.txt
-num_classes: 1                # binary (car vs background)
-mask_values: [0, 1]
-
-# model
-arch: unet
-encoder: resnet34
-encoder_weights: imagenet     # transfer learning
-in_channels: 3
-
-# training
-epochs: 50
-batch_size: 8
-img_size: 512
-optimizer: adamw
-lr: 3.0e-4
-weight_decay: 1.0e-4
-loss: bce_dice                # BCE + Dice combination
-amp: true                     # mixed precision
-num_workers: 4
-seed: 42
-
-# logging / ckpt
-out_dir: runs/car_unet_r34
-save_best_metric: dice
+**Model & attention:**
+```python
+model = smp.Unet(
+    encoder_name=ENCODER,
+    encoder_weights=ENCODER_WEIGHTS,
+    classes=1, activation=None,
+    decoder_attention_type=("scse" if ATTN_SCSE else None),
+).to(device)
 ```
 
----
+**Loss / Optim / LR schedule:**
+```python
+# Loss
+bce = nn.BCEWithLogitsLoss()
+def dice_loss(logits, targets, eps=1.0): ...  # standard differentiable Dice
+def bce_dice(logits, targets, wb=0.5, wd=0.5):
+    return wb*bce(logits, targets) + wd*dice_loss(logits, targets)
 
-## Training
+# Optimizer
+opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
 
-```bash
-python scripts/train_unet.py --config configs/car_unet_resnet34.yaml
+# LR scheduler (cosine decay over epochs)
+sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=EPOCHS)
+```
+- **Warm‑freeze:** encoder params are **frozen** initially; at epoch `WARM_FREEZE+1` the encoder is **unfrozen** and a **fresh AdamW** is instantiated with the same `LR`/`weight_decay`. The cosine scheduler is **re‑initialized** with `T_max = remaining_epochs`.
+
+**Mixed precision (AMP):** training/eval use `autocast(enabled=MIXED)` and `GradScaler(enabled=MIXED)`.
+
+**Metrics & checkpointing:**
+```python
+iou_m  = BinaryJaccardIndex(threshold=0.5).to(device)  # IoU
+dice_m = BinaryF1Score(threshold=0.5).to(device)       # Dice (F1)
+# Save best by val IoU
+torch.save({"state_dict": model.state_dict(),
+            "encoder": ENCODER,
+            "encoder_weights": ENCODER_WEIGHTS}, f"{OUT_DIR}/unet_effb2_best.pth")
 ```
 
-**What it does:**
-- Builds U-Net with the chosen **pretrained encoder** (e.g., ResNet34 via SMP).
-- Uses **Albumentations** for train-time augmentation (e.g., flips, resize, color jitter).
-- Logs to **TensorBoard** (`runs/...`). Saves best weights by `dice` (configurable).
-
-**Common knobs:**
-- `img_size` (e.g., 384/512)
-- `encoder` (e.g., `resnet34`, `efficientnet-b0`, `timm-mobilenetv3_large_100`)
-- `loss` (e.g., `bce`, `dice`, `bce_dice`, `focal_dice`)
-- `amp` (enable/disable mixed precision)
-
-Launch TensorBoard:
-```bash
-tensorboard --logdir runs
-```
+**Visualization:** after training, the notebook writes a small **gallery** of predictions (`pred_samples/`) with edge overlays for visual QC.
 
 ---
 
-## Evaluation & Metrics
+## How to Run (Colab)
 
-Typical segmentation metrics logged:
-- **Dice** (F1), **IoU/Jaccard**, **Precision/Recall**, **Pixel accuracy**
-
-```text
-val/dice:       0.91
-val/iou:        0.84
-val/precision:  0.93
-val/recall:     0.90
-```
-
-> Exact numbers depend on split, encoder, and mask quality (bbox vs grabcut).
+1. Open the notebook and **set paths** in the configuration cells:
+   - data roots (`ROOT_DIR`, `OUT_DIR`), model checkpoints (`SAM2_CKPT`), dataset split paths.
+2. Run the **data generation** section — it will create `images/`, `masks/`, and `meta.csv`.  
+   You can re‑run to resume where it left off.
+3. Run the **training** section — monitor IoU/Dice; best weights saved to `OUT_DIR`.
+4. Run the **evaluation/inference** section — preview predictions or heatmaps.
 
 ---
 
-## Inference
-
-```bash
-python scripts/infer_unet.py   --weights runs/car_unet_r34/best.pth   --input_dir data/raw/images/test   --out_dir runs/preds_test   --threshold 0.5
-```
-
-- Saves predicted **binary masks** (PNG), optionally **overlay** images.
-- Set `--threshold` for binarization.
+## Notes & Tips
+- If you don’t want zero‑shot detection, set `USE_DETECTOR=False` to rely solely on **SAM 2 automatic masks** (usually slower and sometimes less precise on cars).
+- `LONG_SIDE` controls pre‑labeling resize; larger values improve SAM accuracy but cost more memory.
+- For faster convergence, reduce augmentation strength; for robustness, keep the defaults.
+- To switch encoders, change `ENCODER` (any SMP/timm backbone) and keep `ENCODER_WEIGHTS="imagenet"` for transfer learning.
 
 ---
 
-## Results (Example)
-
-| Encoder        | Img Size | Loss      | Dice ↑ | IoU ↑ | Notes                |
-|----------------|----------|-----------|--------|-------|----------------------|
-| ResNet34       | 512      | BCE+Dice  | 0.90   | 0.82  | GrabCut masks        |
-| EfficientNet-B0| 512      | BCE+Dice  | 0.91   | 0.84  | Slightly better Dice |
-
-> These are illustrative; run on your split to produce exact numbers and figures.
-
----
-
-## Reproducibility
-
-- Set `seed` in config to fix dataloader order, splits, and augmentations where possible.
-- Pin package versions (consider a `requirements.txt` or `environment.yml`).
-
-Example `requirements.txt` (minimal):
-```
-torch
-torchvision
-segmentation-models-pytorch
-timm
-albumentations
-opencv-python
-numpy
-pillow
-scikit-learn
-matplotlib
-tqdm
-pyyaml
-tensorboard
-```
-
----
-
-## Known Limitations
-
-- **BBox-only masks** are coarse; expect lower ceiling without refinement.
-- **GrabCut** quality depends on bbox tightness and image content.
-- This setup targets **binary segmentation** (car vs background); multi-class needs changes.
-- Stanford Cars includes **fine-grained categories** but only **bbox annotations**; this pipeline **does not** perform full instance segmentation without additional tooling/labels.
-
----
-
-## FAQ
-
-**Q: Why U-Net with a pretrained encoder?**  
-A: Transfer learning accelerates convergence and improves generalization, especially when masks are noisy/coarse.
-
-**Q: Can I use a different backbone?**  
-A: Yes—change `encoder` in the config (any **SMP/timm**-supported backbone).
-
-**Q: How do I improve mask quality?**  
-A: Use **GrabCut** mode, try **guided filtering**, or integrate a stronger segmenter (e.g., SAM) as an optional refinement step.
-
-**Q: Multi-class support?**  
-A: Set `num_classes > 1`, adjust loss (e.g., soft Dice), and produce multi-class masks.
-
----
-
-## Citations & Acknowledgments
-
-**Stanford Cars dataset**:  
-Krause, J., Stark, M., Deng, J., & Fei-Fei, L. (2013). *3D Object Representations for Fine-Grained Categorization*. ICCV Workshops.
-
-**Libraries**:  
-- [PyTorch](https://pytorch.org/)  
-- [segmentation-models-pytorch](https://github.com/qubvel/segmentation_models.pytorch)  
-- [timm](https://github.com/huggingface/pytorch-image-models)  
-- [Albumentations](https://github.com/albumentations-team/albumentations)  
-- [OpenCV](https://opencv.org/)
-
-> Please follow the dataset’s original license/terms. This repo provides code, not data.
+## Acknowledgments
+- **Stanford Cars dataset** (Krause et al., ICCV Workshops 2013).  
+- **SAM 2** (Meta/FAIR) and **OWL‑V2** (Google).  
+- **PyTorch**, **Albumentations**, **segmentation-models-pytorch**, **timm**, **TorchMetrics**.
 
 ---
 
 ## License
-
-- **Code**: MIT (or your chosen license).  
-- **Data**: Not included. Users must download Stanford Cars separately under its terms.
+Code: MIT (or your choice). Dataset not included; obtain it under its original terms.
